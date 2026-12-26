@@ -1,167 +1,266 @@
-//// Plugin originally written for Equicord at 2026-02-16 by https://github.com/Bluscream, https://antigravity.google
-// region Imports
-import "./styles.css";
+/*
+ * Vencord, a Discord client mod
+ * Copyright (c) 2026 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
 
+import { playAudio } from "@api/AudioPlayer";
 import { ApplicationCommandInputType, sendBotMessage } from "@api/Commands";
-import { Logger } from "@utils/Logger";
 import { NavContextMenuPatchCallback } from "@api/ContextMenu";
-import { showNotice } from "@api/Notices";
-import { openModal } from "@utils/modal";
+import { currentNotice, noticesQueue, popNotice, showNotice } from "@api/Notices";
+import ErrorBoundary from "@components/ErrorBoundary";
+import { Paragraph } from "@components/Paragraph";
+import { getCurrentChannel } from "@utils/discord";
+import { pluralize } from "@utils/misc";
+import { humanFriendlyJoin } from "@utils/text";
 import definePlugin from "@utils/types";
-import type { Channel } from "@vencord/discord-types";
+import type { Channel, RenderModalProps } from "@vencord/discord-types";
+import { ChannelType } from "@vencord/discord-types/enums";
 import {
+    AuthenticationStore,
+    ChannelActions,
+    ChannelRouter,
     ChannelStore,
+    closeModal,
     GuildStore,
     Menu,
+    Modal,
+    openModal,
+    PermissionsBits,
+    PermissionStore,
     SelectedChannelStore,
-    NavigationRouter,
-    React,
+    showToast,
+    UserStore,
+    VoiceStateStore
 } from "@webpack/common";
-import { Button } from "@components/Button";
-
-import { settings } from "./settings";
-import { isChannelFull } from "./utils";
-import { isVoiceChannel } from "./utils/channels";
-import { registerSharedContextMenu } from "./utils/menus";
-import { WaitPromptModal } from "./components/WaitPromptModal";
-import { waitingChannels, stopWaiting } from "./state";
-import { handleVoiceStateUpdates } from "./events";
-// endregion Imports
 
 import { pluginInfo } from "./info";
+import { settings } from "./settings";
 export { pluginInfo };
 
-// region Variables
-export const logger = new Logger(pluginInfo.id, pluginInfo.color);
-// endregion Variables
+const PATTERNS = {
+    /** Module with Discord's handler for clicking a voice channel (handleVoiceConnect). */
+    voiceConnectFind: "VoiceChannel, transitionTo: Channel does not have a guildId",
+    /** The "||x.default.selectVoiceChannel(channel.id)" call in that handler which joins the clicked channel. */
+    voiceConnectMatch: /(?=\|\|\i\.\i\.selectVoiceChannel\((\i)\.id\))/,
+    /** Context menu the item is added to. */
+    channelContextMenu: "channel-context",
+    /** Id of the item added to the voice channel context menu. */
+    menuItemId: "vc-wait-for-slot",
+    /** Modal key and notice id of the "a slot opened" offer for a channel. */
+    offerKey: (channelId: string) => `vc-wfs-offer-${channelId}`
+};
 
-// region Utils
-function promptVoiceChannel(channel: Channel | null | undefined): boolean {
-    if (!isVoiceChannel(channel)) return false;
+interface VoiceStateUpdate {
+    userId: string;
+    sessionId?: string;
+    channelId?: string | null;
+    oldChannelId?: string | null;
+}
 
-    if (!channel.userLimit) return false;
-    if (!isChannelFull(channel)) {
-        return false;
+interface SlotModalProps {
+    modalProps: RenderModalProps;
+    channel: Channel;
+    title: string;
+    text: string;
+    confirmText: string;
+    onConfirm(): void;
+}
+
+const waiting = new Set<string>();
+const offers = new Map<string, "modal" | "notice">();
+
+function isFull(channel: Channel) {
+    return channel.userLimit > 0
+        && Object.keys(VoiceStateStore.getVoiceStatesForChannel(channel.id)).length >= channel.userLimit
+        && !PermissionStore.can(PermissionsBits.MOVE_MEMBERS, channel);
+}
+
+function canWaitFor(channel: Channel) {
+    return channel.type === ChannelType.GUILD_VOICE
+        && channel.id !== SelectedChannelStore.getVoiceChannelId()
+        && PermissionStore.can(PermissionsBits.CONNECT, channel)
+        && isFull(channel);
+}
+
+function getJoinableChannel(channelId: string) {
+    const channel = ChannelStore.getChannel(channelId);
+    return channel && PermissionStore.can(PermissionsBits.CONNECT, channel) ? channel : null;
+}
+
+function isNoticeQueued(id: string) {
+    return currentNotice?.id === id || noticesQueue.some(notice => notice.id === id);
+}
+
+function closeOffer(channelId: string) {
+    const kind = offers.get(channelId);
+    const key = PATTERNS.offerKey(channelId);
+    offers.delete(channelId);
+
+    if (kind === "modal") {
+        closeModal(key);
+    } else if (currentNotice?.id === key) {
+        popNotice();
+    } else {
+        const index = noticesQueue.findIndex(notice => notice.id === key);
+        if (index !== -1) noticesQueue.splice(index, 1);
+    }
+}
+
+function startWaiting(channel: Channel) {
+    waiting.add(channel.id);
+    showToast({ text: `Waiting for a slot in ${channel.name}.` });
+}
+
+function stopWaiting(channelId?: string) {
+    for (const id of channelId ? [channelId] : [...waiting, ...offers.keys()]) {
+        waiting.delete(id);
+        closeOffer(id);
+    }
+}
+
+function join(channelId: string) {
+    stopWaiting();
+    ChannelActions.selectVoiceChannel(channelId);
+}
+
+const SlotModal = ErrorBoundary.wrap(({ modalProps, channel, title, text, confirmText, onConfirm }: SlotModalProps) => {
+    const guild = GuildStore.getGuild(channel.guild_id);
+
+    return (
+        <Modal
+            {...modalProps}
+            size="sm"
+            title={title}
+            subtitle={guild ? `${channel.name} in ${guild.name}` : channel.name}
+            actions={[
+                {
+                    text: confirmText,
+                    variant: "primary",
+                    onClick() {
+                        modalProps.onClose();
+                        onConfirm();
+                    }
+                },
+                {
+                    text: "Jump",
+                    variant: "secondary",
+                    onClick() {
+                        modalProps.onClose();
+                        ChannelRouter.transitionToChannel(channel.id);
+                    }
+                },
+                {
+                    text: "Cancel",
+                    variant: "secondary",
+                    onClick: modalProps.onClose
+                }
+            ]}
+        >
+            <Paragraph size="md">{text}</Paragraph>
+        </Modal>
+    );
+}, { noop: true });
+
+function offerSlot(channel: Channel) {
+    const { notificationSound, notificationSoundUrl, autoJoin, showModal, showNotice: showSlotNotice, sendBotMessage: sendSlotMessage } = settings.store;
+    const key = PATTERNS.offerKey(channel.id);
+
+    if (notificationSound) playAudio(notificationSoundUrl);
+    if (autoJoin) {
+        showToast({ text: `A slot opened in ${channel.name}, joining now.`, variant: "success" });
+        return join(channel.id);
     }
 
-    if (waitingChannels.has(channel.id)) return true;
+    if (sendSlotMessage) {
+        sendBotMessage(getCurrentChannel()?.id ?? channel.id, { content: `A slot opened in <#${channel.id}>.` });
+    }
+
+    if (showModal) {
+        offers.set(channel.id, "modal");
+        openModal(modalProps => (
+            <SlotModal
+                modalProps={modalProps}
+                channel={channel}
+                title="Slot Available"
+                text="A slot opened in this voice channel. Would you like to join?"
+                confirmText="Join Now"
+                onConfirm={() => join(channel.id)}
+            />
+        ), { modalKey: key, onCloseCallback: () => offers.delete(channel.id) });
+    } else if (showSlotNotice) {
+        offers.set(channel.id, "notice");
+        showNotice({
+            id: key,
+            message: `A slot opened in ${channel.name}.`,
+            buttonText: "Join",
+            callback: () => join(channel.id)
+        });
+    } else {
+        showToast({ text: `A slot opened in ${channel.name}.`, variant: "success" });
+    }
+}
+
+function check() {
+    for (const [channelId, kind] of offers) {
+        const channel = getJoinableChannel(channelId);
+        if (kind === "notice" && !isNoticeQueued(PATTERNS.offerKey(channelId))) {
+            offers.delete(channelId);
+        } else if (!channel) {
+            closeOffer(channelId);
+        } else if (isFull(channel)) {
+            closeOffer(channelId);
+            waiting.add(channelId);
+            showToast({ text: `The slot in ${channel.name} was taken, waiting again.` });
+        }
+    }
+
+    for (const channelId of waiting) {
+        const channel = getJoinableChannel(channelId);
+        if (channel && isFull(channel)) continue;
+
+        waiting.delete(channelId);
+        if (channel) offerSlot(channel);
+    }
+}
+
+function promptVoiceChannel(channel: Channel | null | undefined) {
+    if (!channel || !canWaitFor(channel)) return false;
+
+    if (waiting.has(channel.id)) {
+        showToast({ text: `Already waiting for a slot in ${channel.name}.` });
+        return true;
+    }
 
     openModal(modalProps => (
-        <WaitPromptModal
+        <SlotModal
             modalProps={modalProps}
             channel={channel}
-            onWait={() => {
-                waitingChannels.add(channel.id);
-                if (settings.store.showNotice) {
-                    showNotice(
-                        React.createElement(
-                            "div",
-                            { className: "vc-wfs-notice" },
-                            React.createElement(
-                                "span",
-                                { className: "vc-wfs-notice-text" },
-                                `Waiting for slot in ${channel.name}...`
-                            ),
-                            React.createElement(
-                                "div",
-                                { className: "vc-wfs-notice-actions" },
-                                React.createElement(
-                                    Button,
-                                    {
-                                        size: "small",
-                                        variant: "secondary",
-                                        onClick: () => {
-                                            const guildId = channel.guild_id ?? "@me";
-                                            NavigationRouter.transitionTo(`/channels/${guildId}/${channel.id}`);
-                                        }
-                                    },
-                                    "Jump"
-                                )
-                            )
-                        ),
-                        "Stop",
-                        () => stopWaiting(channel.id)
-                    );
-                }
-            }}
-            onJump={() => {
-                const guildId = channel.guild_id ?? "@me";
-                NavigationRouter.transitionTo(`/channels/${guildId}/${channel.id}`);
-            }}
+            title="Channel Full"
+            text="Would you like to wait for a slot to open in this voice channel?"
+            confirmText="Wait for Slot"
+            onConfirm={() => startWaiting(channel)}
         />
     ));
 
     return true;
 }
 
-const VoiceChannelContext: NavContextMenuPatchCallback = (children, { channel }) => {
-    if (!isVoiceChannel(channel)) return;
-    if (SelectedChannelStore.getVoiceChannelId() === channel.id) return;
+const ChannelContext: NavContextMenuPatchCallback = (children, { channel }: { channel?: Channel; }) => {
+    if (!settings.store.showMenuItem || !channel) return;
 
-    const isWaiting = waitingChannels.has(channel.id);
-    const isFull = isChannelFull(channel);
+    const isWaiting = waiting.has(channel.id);
+    if (!isWaiting && !canWaitFor(channel)) return;
 
-    const items: any[] = [];
-    if (isWaiting) {
-        items.push(
-            <Menu.MenuItem
-                key="stop-waiting-slot"
-                id="stop-waiting-slot"
-                label="Stop Waiting for Slot"
-                action={() => stopWaiting(channel.id)}
-            />
-        );
-    } else if (isFull) {
-        items.push(
-            <Menu.MenuItem
-                key="wait-for-slot"
-                id="wait-for-slot"
-                label="Wait for Slot"
-                action={() => {
-                    waitingChannels.add(channel.id);
-                    if (settings.store.showNotice) {
-                        showNotice(
-                            React.createElement(
-                                "div",
-                                { className: "vc-wfs-notice" },
-                                React.createElement(
-                                    "span",
-                                    { className: "vc-wfs-notice-text" },
-                                    `Waiting for slot in ${channel.name}...`
-                                ),
-                                React.createElement(
-                                    "div",
-                                    { className: "vc-wfs-notice-actions" },
-                                    React.createElement(
-                                        Button,
-                                        {
-                                            size: "small",
-                                            variant: "secondary",
-                                            onClick: () => {
-                                                const guildId = channel.guild_id ?? "@me";
-                                                NavigationRouter.transitionTo(`/channels/${guildId}/${channel.id}`);
-                                            }
-                                        },
-                                        "Jump"
-                                    )
-                                )
-                            ),
-                            "Stop",
-                            () => stopWaiting(channel.id)
-                        );
-                    }
-                }}
-            />
-        );
-    }
-
-    if (items.length > 0) {
-        children.splice(-1, 0, ...items);
-    }
+    children.splice(-1, 0, (
+        <Menu.MenuItem
+            id={PATTERNS.menuItemId}
+            label={isWaiting ? "Stop Waiting for Slot" : "Wait for Slot"}
+            action={() => isWaiting ? stopWaiting(channel.id) : startWaiting(channel)}
+        />
+    ));
 };
-// endregion Utils
 
-// region Definition
 export default definePlugin({
     name: pluginInfo.name,
     description: pluginInfo.description,
@@ -170,64 +269,75 @@ export default definePlugin({
 
     patches: [
         {
-            find: "VoiceChannel, transitionTo: Channel does not have a guildId",
+            find: PATTERNS.voiceConnectFind,
             replacement: {
-                match: /(?=\|\|\i\.\i\.selectVoiceChannel\((\i)\.id\))/,
+                match: PATTERNS.voiceConnectMatch,
                 replace: "||$self.promptVoiceChannel($1)"
             }
         }
     ],
 
+    contextMenus: {
+        [PATTERNS.channelContextMenu]: ChannelContext
+    },
+
     promptVoiceChannel,
 
-    stopCleanup: null as (() => void) | null,
-    start() {
-        waitingChannels.clear();
-        this.stopCleanup = registerSharedContextMenu(pluginInfo.id, {
-            "channel-context": (children, props) => {
-                if (props.channel) VoiceChannelContext(children, props);
-            }
-        });
-    },
     stop() {
-        waitingChannels.clear();
-        this.stopCleanup?.();
+        stopWaiting();
     },
 
     flux: {
-        VOICE_STATE_UPDATES: handleVoiceStateUpdates
+        VOICE_STATE_UPDATES({ voiceStates }: { voiceStates: VoiceStateUpdate[]; }) {
+            if (!waiting.size && !offers.size) return;
+
+            const userId = UserStore.getCurrentUser().id;
+            const sessionId = AuthenticationStore.getSessionId();
+            for (const state of voiceStates) {
+                if (state.userId !== userId || state.sessionId !== sessionId) continue;
+
+                const joinedWaited = state.channelId != null && (waiting.has(state.channelId) || offers.has(state.channelId));
+                const disconnected = state.channelId == null && state.oldChannelId != null && settings.store.stopOnDisconnect;
+                if (joinedWaited || disconnected) return stopWaiting();
+            }
+
+            check();
+        },
+
+        CHANNEL_UPDATES: check,
+        CHANNEL_DELETE: check,
+
+        LOGOUT() {
+            stopWaiting();
+        }
     },
 
     commands: [
         {
             name: "waiting",
-            description: "List channels you are currently waiting for",
-            inputType: ApplicationCommandInputType.BOT,
-            execute: (args, ctx) => {
-                if (waitingChannels.size === 0) {
-                    sendBotMessage(ctx.channel.id, { content: "You are not waiting for any channels." });
-                    return;
-                }
-
-                let msg = "**Waiting for Slots:**\n";
-                waitingChannels.forEach(id => {
-                    const ch = ChannelStore.getChannel(id);
-                    const guild = GuildStore.getGuild(ch?.guild_id);
-                    msg += `- **${guild?.name || "Unknown"}** / #${ch?.name || id}\n`;
+            description: "List the voice channels you are waiting on for a slot.",
+            inputType: ApplicationCommandInputType.BUILT_IN,
+            execute(_args, ctx) {
+                sendBotMessage(ctx.channel.id, {
+                    content: waiting.size
+                        ? `Waiting for a slot in ${humanFriendlyJoin([...waiting], id => `<#${id}>`)}.`
+                        : "You are not waiting for a slot in any voice channel."
                 });
-                sendBotMessage(ctx.channel.id, { content: msg });
             }
         },
         {
             name: "stopwaiting",
-            description: "Stop waiting for all channels",
-            inputType: ApplicationCommandInputType.BOT,
-            execute: (args, ctx) => {
-                const count = waitingChannels.size;
-                waitingChannels.clear();
-                sendBotMessage(ctx.channel.id, { content: `Stopped waiting for ${count} channels.` });
+            description: "Stop waiting for a slot in all voice channels.",
+            inputType: ApplicationCommandInputType.BUILT_IN,
+            execute(_args, ctx) {
+                const count = waiting.size;
+                stopWaiting();
+                sendBotMessage(ctx.channel.id, {
+                    content: count
+                        ? `Stopped waiting for a slot in ${pluralize(count, "voice channel")}.`
+                        : "You were not waiting for a slot in any voice channel."
+                });
             }
         }
     ]
 });
-// endregion Definition

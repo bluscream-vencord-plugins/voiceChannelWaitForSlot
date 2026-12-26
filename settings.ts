@@ -1,47 +1,53 @@
+/*
+ * Vencord, a Discord client mod
+ * Copyright (c) 2026 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
 import { definePluginSettings } from "@api/Settings";
+import { parseUrl } from "@utils/misc";
 import { OptionType } from "@utils/types";
 
 export const settings = definePluginSettings({
     autoJoin: {
         type: OptionType.BOOLEAN,
-        description: "Automatically join the channel when a slot becomes available (skips confirmation)",
-        default: false,
-        restartNeeded: false,
+        description: "Join the channel right away when a slot opens, without asking first.",
+        default: false
     },
     showModal: {
         type: OptionType.BOOLEAN,
-        description: "Show a confirmation modal when a slot becomes available",
-        default: true,
-        restartNeeded: false,
+        description: "Ask in a confirmation modal when a slot opens.",
+        default: true
     },
     showNotice: {
         type: OptionType.BOOLEAN,
-        description: "Show a banner notice at the top of the client when a slot becomes available",
-        default: true,
-        restartNeeded: false,
+        description: "Ask in a notice bar at the top of the client when a slot opens and the confirmation modal is turned off.",
+        default: true
     },
     notificationSound: {
         type: OptionType.BOOLEAN,
-        description: "Play a notification sound when a slot becomes available",
-        default: true,
-        restartNeeded: false,
+        description: "Play a sound when a slot opens.",
+        default: true
     },
     notificationSoundUrl: {
         type: OptionType.STRING,
-        description: "URL for the notification sound",
+        description: "URL of the sound to play when a slot opens.",
         default: "https://raw.githubusercontent.com/Equicord/Equibored/main/sounds/waitForSlot/notification.mp3",
-        restartNeeded: false,
+        isValid: (value: string) => parseUrl(value)?.protocol === "https:" || "Enter a valid https URL."
     },
     sendBotMessage: {
         type: OptionType.BOOLEAN,
-        description: "Send a local bot message to the text chat when a slot becomes available",
-        default: true,
-        restartNeeded: false,
+        description: "Post a message only you can see in the chat you have open when a slot opens.",
+        default: true
     },
     stopOnDisconnect: {
         type: OptionType.BOOLEAN,
-        description: "Stop waiting if you disconnect from voice entirely",
-        default: true,
-        restartNeeded: false,
+        description: "Stop waiting for all channels when you disconnect from voice.",
+        default: true
     },
+    showMenuItem: {
+        type: OptionType.BOOLEAN,
+        description: "Show the Wait for Slot item in the context menu of full voice channels.",
+        default: true
+    }
 });

@@ -1,7 +1,7 @@
 {
     "name": "voiceChannelWaitForSlot",
     "version": "1.0.0",
-    "description": "Automatically joins voice channels when they are no longer full",
+    "description": "Waits for a slot in full voice channels and lets you join as soon as one opens.",
     "main": "index.tsx",
     "author": {
         "name": "Bluscream",

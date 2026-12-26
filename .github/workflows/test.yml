@@ -1,10 +1,12 @@
 name: Test Plugin
 
 on:
-    push:
-        branches: [main, master]
-    pull_request:
-        branches: [main, master]
+    workflow_dispatch:
+    # Disabled: workflows do not run under this account; uncomment if you fork this repository.
+    # push:
+    #     branches: [main, master]
+    # pull_request:
+    #     branches: [main, master]
 
 jobs:
     test:

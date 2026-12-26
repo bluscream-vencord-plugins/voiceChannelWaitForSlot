@@ -1,53 +1,38 @@
-# Vencord Wait For Voice Channel Slot Plugin
+# VoiceChannelWaitForSlot
 
-A Vencord plugin that adds a "Wait for Slot" button to voice channel context menus. This plugin allows you to wait until a slot becomes available in a full voice channel instead of manually checking back.
+An Equicord userplugin that waits for a slot in full voice channels and lets you join as soon as one opens. It is an extended take on Equicord's built-in WaitForSlot: several channels at once, a confirmation modal, slash commands and more settings. Enable only one of the two, since both hook the same click on a full voice channel.
 
 ## Features
 
-- **Context Menu Integration**: Right-click on any voice channel to see the "Wait for Slot" option
-- **Smart Detection**: Only shows the option when the channel is actually full (at user limit)
-- **Automatic Monitoring**: Continuously checks for available slots
-- **Sound Notifications**: Optional notification sound when a slot becomes available
-- **Confirmation Modal**: Optional confirmation dialog when a slot becomes available
-- **Progress Updates**: Shows waiting status toasts at configurable intervals
-- **Multi-Channel Support**: Wait for slots in multiple channels across multiple servers
-- **Auto-Stop**: Automatically stops waiting when you disconnect from voice
-- **Immediate Join**: If a slot is already available, joins immediately
-- **Commands**: `/stopwaiting` and `/waiting` commands for management
+- **Click a full channel**: clicking a voice channel that is at its user limit asks whether you want to wait for a slot instead of failing to join.
+- **Context menu**: right-click a full voice channel and pick "Wait for Slot", or "Stop Waiting for Slot" on a channel you are waiting on.
+- **Several channels**: wait on any number of channels across servers. Joining one of them stops the rest.
+- **Slot offers**: when a slot opens you get a confirmation modal, a notice bar, or you join automatically. If someone else takes the slot before you answer, the offer closes and the plugin keeps waiting.
+- **Sound, toasts and a local message**: optional sound and a message only you can see when a slot opens, plus toasts for status changes.
+- **Auto stop**: waiting stops when you disconnect from voice (optional), join a waited channel, lose permission to connect, or the channel is deleted.
+- **Commands**: `/waiting` lists the channels you are waiting on, `/stopwaiting` stops waiting for all of them.
+
+Only normal voice channels are handled. Stage channels are skipped, and channels where you have the Move Members permission are never treated as full because that permission bypasses the user limit.
 
 ## Settings
 
-- **Show Confirmation Modal**: Show confirmation dialog when a slot becomes available (default: enabled)
-- **Play Sound**: Play notification sound when a slot becomes available (default: enabled)
-- **Stop on Disconnect**: Stop waiting when you disconnect from voice (default: enabled)
-- **Toast Interval**: Interval between waiting status toasts in seconds (0 = off, default: 30)
+| Setting | Default | What it does |
+| :--- | :--- | :--- |
+| `autoJoin` | off | Join right away when a slot opens, without asking first. |
+| `showModal` | on | Ask in a confirmation modal when a slot opens. |
+| `showNotice` | on | Ask in a notice bar instead when the confirmation modal is turned off. |
+| `notificationSound` | on | Play a sound when a slot opens. |
+| `notificationSoundUrl` | Equicord's WaitForSlot sound | https URL of the sound to play. |
+| `sendBotMessage` | on | Post a message only you can see in the chat you have open. |
+| `stopOnDisconnect` | on | Stop waiting for all channels when you disconnect from voice. |
+| `showMenuItem` | on | Show the context menu item on full voice channels. |
 
-## How It Works
+The list of waited channels is kept in memory only, so it is empty again after a reload.
 
-1. Right-click on a voice channel that is at its user limit
-2. Select "Wait for Slot" from the context menu
-3. The plugin immediately starts monitoring the channel
-4. When a slot becomes available:
-   - Plays a notification sound (if enabled)
-   - Shows confirmation modal (if enabled) or joins immediately
-5. You'll receive toast notifications about the waiting status and when you successfully join
-
-## Requirements
-
-- Voice channel must have a user limit set
-- Channel must be at its user limit (full)
-- You must have permission to connect to the voice channel
-
-
-
-
-
-
-
-## Installation 
+## Installation
 
 ### 🪄 Installation Wizard
-The easiest way to install this plugin is to use the **[Plugin Installer Generator](https://bluscream-vencord-plugins.github.io)**. 
+The easiest way to install this plugin is to use the **[Plugin Installer Generator](https://bluscream-vencord-plugins.github.io)**.
 Simply select this plugin from the list and download your custom install script.
 
 ### 💻 Manual Installation (PowerShell)
@@ -59,9 +44,8 @@ winget install -e --id OpenJS.NodeJS
 npm install -g pnpm
 git clone https://github.com/Equicord/Equicord Equicord
 New-Item -ItemType Directory -Force -Path "Equicord\src\userplugins" | Out-Null
-git clone https://github.com/bluscream-vencord-plugins/blu-vc-waitforslot.git -b "main" "Equicord\src\userplugins\blu-vc-waitforslot"
+git clone https://github.com/bluscream-vencord-plugins/voiceChannelWaitForSlot.git -b "main" "Equicord\src\userplugins\voiceChannelWaitForSlot"
 cd "Equicord"
-npm install -g pnpm
 pnpm install --frozen-lockfile
 pnpm build
 pnpm buildWeb
