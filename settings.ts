@@ -40,6 +40,15 @@ export const settings = definePluginSettings({
         description: "Post a message only you can see in the chat you have open when a slot opens.",
         default: true
     },
+    afterJoin: {
+        type: OptionType.SELECT,
+        description: "What happens to the other channels you are waiting for once you join one of them.",
+        options: [
+            { label: "Stop Waiting for the Others", value: "stop", default: true },
+            { label: "Keep Waiting for Earlier Picks", value: "keepEarlier" },
+            { label: "Keep Waiting for All Others", value: "keepAll" }
+        ]
+    },
     stopOnDisconnect: {
         type: OptionType.BOOLEAN,
         description: "Stop waiting for all channels when you disconnect from voice.",

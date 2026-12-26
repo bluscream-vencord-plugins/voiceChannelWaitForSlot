@@ -50,6 +50,7 @@ const PATTERNS = {
     /** Ids of the items added to the Equicord Toolbox. */
     toolbox: {
         mode: "vc-wfs-toolbox-mode",
+        afterJoin: "vc-wfs-toolbox-after-join",
         stop: "vc-wfs-toolbox-stop",
         toggle: (key: string) => `vc-wfs-toolbox-${key}`
     },
@@ -70,7 +71,7 @@ const TOOLBOX_TOGGLES = [
     { key: "stopOnDisconnect", label: "Stop Waiting on Disconnect" }
 ] as const;
 
-const TOOLBOX_KEYS: (keyof typeof settings.store)[] = ["autoJoin", "showModal", "showNotice", "notificationSound", "sendBotMessage", "stopOnDisconnect"];
+const TOOLBOX_KEYS: (keyof typeof settings.store)[] = ["autoJoin", "showModal", "showNotice", "notificationSound", "sendBotMessage", "afterJoin", "stopOnDisconnect"];
 
 interface VoiceStateUpdate {
     userId: string;
@@ -90,6 +91,8 @@ interface SlotModalProps {
 
 const waiting = new Set<string>();
 const offers = new Map<string, "modal" | "notice">();
+/** Every channel in the order it was picked, which is its priority. Can hold channels that are no longer waited on. */
+let order: string[] = [];
 
 function isFull(channel: Channel) {
     return channel.userLimit > 0
@@ -129,6 +132,7 @@ function closeOffer(channelId: string) {
 }
 
 function startWaiting(channel: Channel) {
+    order = [...order.filter(id => id !== channel.id), channel.id];
     waiting.add(channel.id);
     showToast({ text: `Waiting for a slot in ${channel.name}.` });
 }
@@ -140,8 +144,14 @@ function stopWaiting(channelId?: string) {
     }
 }
 
+function onJoined(channelId: string) {
+    const { afterJoin } = settings.store;
+    if (afterJoin === "stop") return stopWaiting();
+    for (const id of afterJoin === "keepAll" ? [channelId] : order.slice(order.indexOf(channelId))) stopWaiting(id);
+}
+
 function join(channelId: string) {
-    stopWaiting();
+    onJoined(channelId);
     ChannelActions.selectVoiceChannel(channelId);
 }
 
@@ -236,7 +246,9 @@ function check() {
         }
     }
 
-    for (const channelId of waiting) {
+    for (const channelId of order) {
+        if (!waiting.has(channelId)) continue;
+
         const channel = getJoinableChannel(channelId);
         if (channel && isFull(channel)) continue;
 
@@ -299,6 +311,18 @@ function toolboxActions() {
                 />
             ))}
         </Menu.MenuItem>,
+        <Menu.MenuItem key={PATTERNS.toolbox.afterJoin} id={PATTERNS.toolbox.afterJoin} label="After Joining a Channel">
+            {settings.def.afterJoin.options.map(({ label, value }) => (
+                <Menu.MenuRadioItem
+                    key={value}
+                    id={PATTERNS.toolbox.toggle(value)}
+                    group={PATTERNS.toolbox.afterJoin}
+                    label={label}
+                    checked={current.afterJoin === value}
+                    action={() => settings.store.afterJoin = value}
+                />
+            ))}
+        </Menu.MenuItem>,
         ...TOOLBOX_TOGGLES.map(({ key, label }) => (
             <Menu.MenuCheckboxItem
                 key={key}
@@ -355,9 +379,11 @@ export default definePlugin({
             for (const state of voiceStates) {
                 if (state.userId !== userId || state.sessionId !== sessionId) continue;
 
-                const joinedWaited = state.channelId != null && (waiting.has(state.channelId) || offers.has(state.channelId));
-                const disconnected = state.channelId == null && state.oldChannelId != null && settings.store.stopOnDisconnect;
-                if (joinedWaited || disconnected) return stopWaiting();
+                if (state.channelId != null) {
+                    if (waiting.has(state.channelId) || offers.has(state.channelId)) onJoined(state.channelId);
+                } else if (state.oldChannelId != null && settings.store.stopOnDisconnect) {
+                    return stopWaiting();
+                }
             }
 
             check();
@@ -379,7 +405,7 @@ export default definePlugin({
             execute(_args, ctx) {
                 sendBotMessage(ctx.channel.id, {
                     content: waiting.size
-                        ? `Waiting for a slot in ${humanFriendlyJoin([...waiting], id => `<#${id}>`)}.`
+                        ? `Waiting for a slot in ${humanFriendlyJoin(order.filter(id => waiting.has(id)), id => `<#${id}>`)}.`
                         : "You are not waiting for a slot in any voice channel."
                 });
             }

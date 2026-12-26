@@ -6,11 +6,11 @@ An Equicord userplugin that waits for a slot in full voice channels and lets you
 
 - **Click a full channel**: clicking a voice channel that is at its user limit asks whether you want to wait for a slot instead of failing to join.
 - **Context menu**: right-click a full voice channel and pick "Wait for Slot", or "Stop Waiting for Slot" on a channel you are waiting on.
-- **Several channels**: wait on any number of channels across servers. Joining one of them stops the rest.
+- **Several channels**: wait on any number of channels across servers. Joining one of them stops the rest by default. `afterJoin` can instead keep the channels you picked earlier, which makes the order you picked them in their priority, or keep all of them.
 - **Slot offers**: when a slot opens you get a confirmation modal, a notice bar, or you join automatically. If someone else takes the slot before you answer, the offer closes and the plugin keeps waiting.
 - **Sound, toasts and a local message**: optional sound and a message only you can see when a slot opens, plus toasts for status changes.
 - **Auto stop**: waiting stops when you disconnect from voice (optional), join a waited channel, lose permission to connect, or the channel is deleted.
-- **Toolbox**: the Equicord Toolbox gets a picker for what happens when a slot opens (join automatically, ask in a modal, ask in a notice bar or just notify), quick toggles for the sound, the local message and stopping on disconnect, and an item that stops all waits.
+- **Toolbox**: the Equicord Toolbox gets a picker for what happens when a slot opens (join automatically, ask in a modal, ask in a notice bar or just notify), quick toggles for the sound, the local message and stopping on disconnect, a picker for what happens to the other waits after joining, and an item that stops all waits.
 - **Commands**: `/waiting` lists the channels you are waiting on, `/stopwaiting` stops waiting for all of them.
 
 Only normal voice channels are handled. Stage channels are skipped, and channels where you have the Move Members permission are never treated as full because that permission bypasses the user limit.
@@ -25,6 +25,7 @@ Only normal voice channels are handled. Stage channels are skipped, and channels
 | `notificationSound` | on | Play a sound when a slot opens. |
 | `notificationSoundUrl` | Equicord's WaitForSlot sound | https URL of the sound to play. |
 | `sendBotMessage` | on | Post a message only you can see in the chat you have open. |
+| `afterJoin` | stop the others | After joining a channel, stop waiting for the others, keep waiting for the ones you picked earlier, or keep waiting for all of them. |
 | `stopOnDisconnect` | on | Stop waiting for all channels when you disconnect from voice. |
 | `showMenuItem` | on | Show the context menu item on full voice channels. |
 
