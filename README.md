@@ -10,6 +10,7 @@ An Equicord userplugin that waits for a slot in full voice channels and lets you
 - **Slot offers**: when a slot opens you get a confirmation modal, a notice bar, or you join automatically. If someone else takes the slot before you answer, the offer closes and the plugin keeps waiting.
 - **Sound, toasts and a local message**: optional sound and a message only you can see when a slot opens, plus toasts for status changes.
 - **Auto stop**: waiting stops when you disconnect from voice (optional), join a waited channel, lose permission to connect, or the channel is deleted.
+- **Toolbox**: the Equicord Toolbox gets a picker for what happens when a slot opens (join automatically, ask in a modal, ask in a notice bar or just notify), quick toggles for the sound, the local message and stopping on disconnect, and an item that stops all waits.
 - **Commands**: `/waiting` lists the channels you are waiting on, `/stopwaiting` stops waiting for all of them.
 
 Only normal voice channels are handled. Stage channels are skipped, and channels where you have the Move Members permission are never treated as full because that permission bypasses the user limit.

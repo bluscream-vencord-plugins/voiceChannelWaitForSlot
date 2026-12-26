@@ -47,9 +47,30 @@ const PATTERNS = {
     channelContextMenu: "channel-context",
     /** Id of the item added to the voice channel context menu. */
     menuItemId: "vc-wait-for-slot",
+    /** Ids of the items added to the Equicord Toolbox. */
+    toolbox: {
+        mode: "vc-wfs-toolbox-mode",
+        stop: "vc-wfs-toolbox-stop",
+        toggle: (key: string) => `vc-wfs-toolbox-${key}`
+    },
     /** Modal key and notice id of the "a slot opened" offer for a channel. */
     offerKey: (channelId: string) => `vc-wfs-offer-${channelId}`
 };
+
+const SLOT_MODES = [
+    { label: "Join Automatically", values: { autoJoin: true } },
+    { label: "Ask in a Modal", values: { autoJoin: false, showModal: true } },
+    { label: "Ask in a Notice Bar", values: { autoJoin: false, showModal: false, showNotice: true } },
+    { label: "Just Notify", values: { autoJoin: false, showModal: false, showNotice: false } }
+];
+
+const TOOLBOX_TOGGLES = [
+    { key: "notificationSound", label: "Play a Sound" },
+    { key: "sendBotMessage", label: "Post a Local Message" },
+    { key: "stopOnDisconnect", label: "Stop Waiting on Disconnect" }
+] as const;
+
+const TOOLBOX_KEYS: (keyof typeof settings.store)[] = ["autoJoin", "showModal", "showNotice", "notificationSound", "sendBotMessage", "stopOnDisconnect"];
 
 interface VoiceStateUpdate {
     userId: string;
@@ -261,6 +282,42 @@ const ChannelContext: NavContextMenuPatchCallback = (children, { channel }: { ch
     ));
 };
 
+function toolboxActions() {
+    const current = settings.use(TOOLBOX_KEYS);
+    const activeMode = SLOT_MODES.find(({ values }) => Object.entries(values).every(([key, value]) => current[key] === value));
+
+    return [
+        <Menu.MenuItem key={PATTERNS.toolbox.mode} id={PATTERNS.toolbox.mode} label="When a Slot Opens">
+            {SLOT_MODES.map(mode => (
+                <Menu.MenuRadioItem
+                    key={mode.label}
+                    id={PATTERNS.toolbox.toggle(mode.label)}
+                    group={PATTERNS.toolbox.mode}
+                    label={mode.label}
+                    checked={mode === activeMode}
+                    action={() => Object.assign(settings.store, mode.values)}
+                />
+            ))}
+        </Menu.MenuItem>,
+        ...TOOLBOX_TOGGLES.map(({ key, label }) => (
+            <Menu.MenuCheckboxItem
+                key={key}
+                id={PATTERNS.toolbox.toggle(key)}
+                label={label}
+                checked={current[key]}
+                action={() => settings.store[key] = !current[key]}
+            />
+        )),
+        <Menu.MenuItem
+            key={PATTERNS.toolbox.stop}
+            id={PATTERNS.toolbox.stop}
+            label={waiting.size ? `Stop Waiting for ${pluralize(waiting.size, "Channel")}` : "Not Waiting for Any Channel"}
+            disabled={!waiting.size}
+            action={() => stopWaiting()}
+        />
+    ];
+}
+
 export default definePlugin({
     name: pluginInfo.name,
     description: pluginInfo.description,
@@ -280,6 +337,8 @@ export default definePlugin({
     contextMenus: {
         [PATTERNS.channelContextMenu]: ChannelContext
     },
+
+    toolboxActions,
 
     promptVoiceChannel,
 
