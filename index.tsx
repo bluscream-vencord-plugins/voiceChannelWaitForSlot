@@ -381,7 +381,7 @@ export default definePlugin({
 
                 if (state.channelId != null) {
                     if (waiting.has(state.channelId) || offers.has(state.channelId)) onJoined(state.channelId);
-                } else if (state.oldChannelId != null && settings.store.stopOnDisconnect) {
+                } else if (state.oldChannelId != null && !SelectedChannelStore.getVoiceChannelId() && settings.store.stopOnDisconnect) {
                     return stopWaiting();
                 }
             }
