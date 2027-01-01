@@ -8,7 +8,7 @@ import { playAudio } from "@api/AudioPlayer";
 import { ApplicationCommandInputType, sendBotMessage } from "@api/Commands";
 import { NavContextMenuPatchCallback } from "@api/ContextMenu";
 import * as DataStore from "@api/DataStore";
-import { currentNotice, dismissNotice, nextNotice, noticesQueue, showNotice } from "@api/Notices";
+import { currentNotice, nextNotice, noticesQueue, showNotice } from "@api/Notices";
 import ErrorBoundary from "@components/ErrorBoundary";
 import { Paragraph } from "@components/Paragraph";
 import { getCurrentChannel } from "@utils/discord";
@@ -102,9 +102,13 @@ interface Wait {
     name: string;
 }
 
+interface Offer {
+    kind: "modal" | "notice";
+}
+
 /** Channels being waited on, also while their slot is being offered or joined. */
 const waiting = new Map<string, Wait>();
-const offers = new Map<string, "modal" | "notice">();
+const offers = new Map<string, Offer>();
 /** Channels the plugin is joining, until Discord confirms it or someone else takes the slot. */
 const joining = new Set<string>();
 /** The waited channels in the order they were picked, which is their priority. */
@@ -139,17 +143,18 @@ function isNoticeQueued(id: string) {
 }
 
 function closeNotice(id: string) {
-    if (currentNotice?.id === id) {
-        // Not popNotice, because that skips a notice when others are queued
-        dismissNotice(currentNotice);
-    } else {
-        const index = noticesQueue.findIndex(notice => notice.id === id);
-        if (index !== -1) noticesQueue.splice(index, 1);
+    const index = noticesQueue.findIndex(notice => notice.id === id);
+    if (index !== -1) {
+        noticesQueue.splice(index, 1);
+    } else if (!currentNotice || currentNotice.id === id) {
+        // Not dismissNotice, whose action type gets overwritten by the type of the notice, so nothing closes.
+        // That also leaves a notice on screen after its X was clicked, when it is no longer the current one.
+        FluxDispatcher.dispatch({ type: "NOTICE_DISMISS", id });
     }
 }
 
 function closeOffer(channelId: string) {
-    const kind = offers.get(channelId);
+    const kind = offers.get(channelId)?.kind;
     const key = PATTERNS.offerKey(channelId);
     offers.delete(channelId);
 
@@ -165,6 +170,7 @@ function keepBar() {
     if (barUp && !isCurrent) {
         barUp = false;
         barHidden = true;
+        closeNotice(PATTERNS.waitingNotice);
     }
     if (barHidden) return;
 
@@ -299,7 +305,7 @@ function offerSlot(channel: Channel, ask: boolean) {
     const { afterJoin, notificationSound, notificationSoundUrl, autoJoin, showModal, showNotice: showSlotNotice, sendBotMessage: sendSlotMessage } = settings.store;
     const key = PATTERNS.offerKey(channel.id);
     // With all waits kept, joining right away would pull you out of the channel you just got into
-    const isSettled = afterJoin === "keepAll" && !!joinedId && joinedId === SelectedChannelStore.getVoiceChannelId();
+    const isSettled = afterJoin === "keepAll" && !!joinedId && joinedId === VoiceStateStore.getVoiceStateForUser(UserStore.getCurrentUser().id)?.channelId;
 
     if (notificationSound) playAudio(notificationSoundUrl);
     if (autoJoin && !ask && !isSettled) {
@@ -312,7 +318,8 @@ function offerSlot(channel: Channel, ask: boolean) {
     }
 
     if (showModal || autoJoin) {
-        offers.set(channel.id, "modal");
+        const offer: Offer = { kind: "modal" };
+        offers.set(channel.id, offer);
         openModal(modalProps => (
             <SlotModal
                 modalProps={modalProps}
@@ -325,12 +332,12 @@ function offerSlot(channel: Channel, ask: boolean) {
         ), {
             modalKey: key,
             onCloseCallback() {
-                // Still an offer means that you closed it, not the plugin
-                if (offers.has(channel.id)) stopWaiting(channel.id);
+                // Still the same offer means that you closed it, not the plugin
+                if (offers.get(channel.id) === offer) stopWaiting(channel.id);
             }
         });
     } else if (showSlotNotice) {
-        offers.set(channel.id, "notice");
+        offers.set(channel.id, { kind: "notice" });
         showNotice({
             id: key,
             message: `A slot opened in ${channel.name}.`,
@@ -345,7 +352,7 @@ function offerSlot(channel: Channel, ask: boolean) {
 }
 
 function check(ask = false) {
-    for (const [channelId, kind] of offers) {
+    for (const [channelId, { kind }] of offers) {
         const channel = ChannelStore.getChannel(channelId);
         if (kind === "notice" && !isNoticeQueued(PATTERNS.offerKey(channelId))) {
             stopWaiting(channelId);
@@ -512,6 +519,12 @@ export default definePlugin({
             check();
         },
 
+        // You went somewhere else before Discord confirmed the join, so that slot is no longer wanted
+        VOICE_CHANNEL_SELECT({ channelId }: { channelId?: string | null; }) {
+            if (!channelId) return joining.clear();
+            if (!joining.has(channelId)) for (const id of joining) stopWaiting(id);
+        },
+
         CHANNEL_UPDATES() {
             check();
         },
@@ -530,7 +543,7 @@ export default definePlugin({
             restored = false;
             stopWaiting();
             // Discord has already dropped its notice here, so dismissing it does nothing
-            if (currentNotice?.id === PATTERNS.waitingNotice) nextNotice();
+            if (currentNotice?.id === PATTERNS.waitingNotice || currentNotice?.id.startsWith(PATTERNS.offerKey(""))) nextNotice();
         }
     },
 
