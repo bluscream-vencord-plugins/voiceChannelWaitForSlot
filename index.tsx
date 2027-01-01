@@ -7,7 +7,8 @@
 import { playAudio } from "@api/AudioPlayer";
 import { ApplicationCommandInputType, sendBotMessage } from "@api/Commands";
 import { NavContextMenuPatchCallback } from "@api/ContextMenu";
-import { currentNotice, noticesQueue, popNotice, showNotice } from "@api/Notices";
+import * as DataStore from "@api/DataStore";
+import { currentNotice, dismissNotice, nextNotice, noticesQueue, showNotice } from "@api/Notices";
 import ErrorBoundary from "@components/ErrorBoundary";
 import { Paragraph } from "@components/Paragraph";
 import { getCurrentChannel } from "@utils/discord";
@@ -22,7 +23,9 @@ import {
     ChannelRouter,
     ChannelStore,
     closeModal,
+    FluxDispatcher,
     GuildStore,
+    lodash,
     Menu,
     Modal,
     openModal,
@@ -55,7 +58,11 @@ const PATTERNS = {
         toggle: (key: string) => `vc-wfs-toolbox-${key}`
     },
     /** Modal key and notice id of the "a slot opened" offer for a channel. */
-    offerKey: (channelId: string) => `vc-wfs-offer-${channelId}`
+    offerKey: (channelId: string) => `vc-wfs-offer-${channelId}`,
+    /** Id of the notice bar shown while waiting. */
+    waitingNotice: "vc-wfs-waiting",
+    /** Where the waits of an account are saved, so that they survive a restart. */
+    storageKey: (userId: string) => `VoiceChannelWaitForSlot_waiting_${userId}`
 };
 
 const SLOT_MODES = [
@@ -89,10 +96,30 @@ interface SlotModalProps {
     onConfirm(): void;
 }
 
-const waiting = new Set<string>();
+/** What is still needed once the channel itself is gone. */
+interface Wait {
+    guildId: string;
+    name: string;
+}
+
+/** Channels being waited on, also while their slot is being offered or joined. */
+const waiting = new Map<string, Wait>();
 const offers = new Map<string, "modal" | "notice">();
-/** Every channel in the order it was picked, which is its priority. Can hold channels that are no longer waited on. */
+/** Channels the plugin is joining, until Discord confirms it or someone else takes the slot. */
+const joining = new Set<string>();
+/** The waited channels in the order they were picked, which is their priority. */
 let order: string[] = [];
+/** The last waited channel you got into. */
+let joinedId: string | undefined;
+
+/** Whether the saved waits are loaded. Nothing is saved before that, so they can't be overwritten. */
+let restored = false;
+let shownWaits: [string, Wait][] = [];
+
+let barUp = false;
+/** Set when the bar was closed with its X. It comes back when the waits change. */
+let barHidden = false;
+let barTimer: ReturnType<typeof setInterval> | undefined;
 
 function isFull(channel: Channel) {
     return channel.userLimit > 0
@@ -107,13 +134,18 @@ function canWaitFor(channel: Channel) {
         && isFull(channel);
 }
 
-function getJoinableChannel(channelId: string) {
-    const channel = ChannelStore.getChannel(channelId);
-    return channel && PermissionStore.can(PermissionsBits.CONNECT, channel) ? channel : null;
-}
-
 function isNoticeQueued(id: string) {
     return currentNotice?.id === id || noticesQueue.some(notice => notice.id === id);
+}
+
+function closeNotice(id: string) {
+    if (currentNotice?.id === id) {
+        // Not popNotice, because that skips a notice when others are queued
+        dismissNotice(currentNotice);
+    } else {
+        const index = noticesQueue.findIndex(notice => notice.id === id);
+        if (index !== -1) noticesQueue.splice(index, 1);
+    }
 }
 
 function closeOffer(channelId: string) {
@@ -121,37 +153,106 @@ function closeOffer(channelId: string) {
     const key = PATTERNS.offerKey(channelId);
     offers.delete(channelId);
 
-    if (kind === "modal") {
-        closeModal(key);
-    } else if (currentNotice?.id === key) {
-        popNotice();
-    } else {
-        const index = noticesQueue.findIndex(notice => notice.id === key);
-        if (index !== -1) noticesQueue.splice(index, 1);
+    if (kind === "modal") closeModal(key);
+    else if (kind === "notice") closeNotice(key);
+}
+
+const barText = () => `Waiting for a slot in ${humanFriendlyJoin(shownWaits, ([id, { name }]) => ChannelStore.getChannel(id)?.name ?? name)}.`;
+
+/** Shows the bar unless another notice needs the space. Equicord has no event for notices, so this runs on a timer while waiting. */
+function keepBar() {
+    const isCurrent = currentNotice?.id === PATTERNS.waitingNotice;
+    if (barUp && !isCurrent) {
+        barUp = false;
+        barHidden = true;
     }
+    if (barHidden) return;
+
+    if (isCurrent) {
+        if (!barUp || !noticesQueue.length) return;
+        barUp = false;
+        closeNotice(PATTERNS.waitingNotice);
+    } else if (!currentNotice && !noticesQueue.length) {
+        barUp = true;
+        showNotice({
+            id: PATTERNS.waitingNotice,
+            message: barText(),
+            buttonText: "Stop Waiting",
+            callback: () => stopWaiting()
+        });
+    }
+}
+
+/** Saves the waits and updates the bar. Has to run after every change to the waits. */
+function update() {
+    const waits = order.flatMap((id): [string, Wait][] => {
+        const wait = waiting.get(id);
+        return wait ? [[id, wait]] : [];
+    });
+    if (lodash.isEqual(waits, shownWaits)) return;
+    shownWaits = waits;
+    if (restored) void DataStore.set(PATTERNS.storageKey(UserStore.getCurrentUser().id), waits);
+
+    barHidden = false;
+    const isShown = barUp && currentNotice?.id === PATTERNS.waitingNotice;
+    if (!waits.length) {
+        clearInterval(barTimer);
+        barTimer = undefined;
+        barUp = false;
+        if (isShown) closeNotice(PATTERNS.waitingNotice);
+        return;
+    }
+
+    barTimer ??= setInterval(keepBar, 1000);
+    if (isShown && currentNotice) {
+        currentNotice.message = barText();
+        FluxDispatcher.dispatch({ type: "NOTICE_SHOW", notice: { ...currentNotice } });
+    } else {
+        barUp = false;
+        keepBar();
+    }
+}
+
+async function restore() {
+    const saved = await DataStore.get<[string, Wait][]>(PATTERNS.storageKey(UserStore.getCurrentUser().id)) ?? [];
+    for (const [id, wait] of saved) waiting.set(id, wait);
+    order = saved.map(([id]) => id);
+    restored = true;
+    update();
+    // Starting Discord shouldn't put you into a voice channel, so a slot that is already free is only offered.
+    check(true);
 }
 
 function startWaiting(channel: Channel) {
+    restored = true;
     order = [...order.filter(id => id !== channel.id), channel.id];
-    waiting.add(channel.id);
+    waiting.set(channel.id, { guildId: channel.guild_id, name: channel.name });
     showToast({ text: `Waiting for a slot in ${channel.name}.` });
+    update();
+    check();
 }
 
 function stopWaiting(channelId?: string) {
-    for (const id of channelId ? [channelId] : [...waiting, ...offers.keys()]) {
+    for (const id of channelId ? [channelId] : [...waiting.keys()]) {
         waiting.delete(id);
+        joining.delete(id);
         closeOffer(id);
     }
+    order = order.filter(id => waiting.has(id));
+    update();
 }
 
 function onJoined(channelId: string) {
     const { afterJoin } = settings.store;
+    joinedId = channelId;
     if (afterJoin === "stop") return stopWaiting();
     for (const id of afterJoin === "keepAll" ? [channelId] : order.slice(order.indexOf(channelId))) stopWaiting(id);
 }
 
+/** Keeps waiting until Discord confirms the join, because someone else can be faster. */
 function join(channelId: string) {
-    onJoined(channelId);
+    closeOffer(channelId);
+    joining.add(channelId);
     ChannelActions.selectVoiceChannel(channelId);
 }
 
@@ -169,8 +270,9 @@ const SlotModal = ErrorBoundary.wrap(({ modalProps, channel, title, text, confir
                     text: confirmText,
                     variant: "primary",
                     onClick() {
-                        modalProps.onClose();
+                        // Closing first would count as declining the slot
                         onConfirm();
+                        modalProps.onClose();
                     }
                 },
                 {
@@ -193,12 +295,14 @@ const SlotModal = ErrorBoundary.wrap(({ modalProps, channel, title, text, confir
     );
 }, { noop: true });
 
-function offerSlot(channel: Channel) {
-    const { notificationSound, notificationSoundUrl, autoJoin, showModal, showNotice: showSlotNotice, sendBotMessage: sendSlotMessage } = settings.store;
+function offerSlot(channel: Channel, ask: boolean) {
+    const { afterJoin, notificationSound, notificationSoundUrl, autoJoin, showModal, showNotice: showSlotNotice, sendBotMessage: sendSlotMessage } = settings.store;
     const key = PATTERNS.offerKey(channel.id);
+    // With all waits kept, joining right away would pull you out of the channel you just got into
+    const isSettled = afterJoin === "keepAll" && !!joinedId && joinedId === SelectedChannelStore.getVoiceChannelId();
 
     if (notificationSound) playAudio(notificationSoundUrl);
-    if (autoJoin) {
+    if (autoJoin && !ask && !isSettled) {
         showToast({ text: `A slot opened in ${channel.name}, joining now.`, variant: "success" });
         return join(channel.id);
     }
@@ -207,7 +311,7 @@ function offerSlot(channel: Channel) {
         sendBotMessage(getCurrentChannel()?.id ?? channel.id, { content: `A slot opened in <#${channel.id}>.` });
     }
 
-    if (showModal) {
+    if (showModal || autoJoin) {
         offers.set(channel.id, "modal");
         openModal(modalProps => (
             <SlotModal
@@ -218,7 +322,13 @@ function offerSlot(channel: Channel) {
                 confirmText="Join Now"
                 onConfirm={() => join(channel.id)}
             />
-        ), { modalKey: key, onCloseCallback: () => offers.delete(channel.id) });
+        ), {
+            modalKey: key,
+            onCloseCallback() {
+                // Still an offer means that you closed it, not the plugin
+                if (offers.has(channel.id)) stopWaiting(channel.id);
+            }
+        });
     } else if (showSlotNotice) {
         offers.set(channel.id, "notice");
         showNotice({
@@ -227,33 +337,43 @@ function offerSlot(channel: Channel) {
             buttonText: "Join",
             callback: () => join(channel.id)
         });
+        keepBar();
     } else {
         showToast({ text: `A slot opened in ${channel.name}.`, variant: "success" });
+        stopWaiting(channel.id);
     }
 }
 
-function check() {
+function check(ask = false) {
     for (const [channelId, kind] of offers) {
-        const channel = getJoinableChannel(channelId);
+        const channel = ChannelStore.getChannel(channelId);
         if (kind === "notice" && !isNoticeQueued(PATTERNS.offerKey(channelId))) {
-            offers.delete(channelId);
-        } else if (!channel) {
+            stopWaiting(channelId);
+        } else if (!channel || !PermissionStore.can(PermissionsBits.CONNECT, channel)) {
             closeOffer(channelId);
         } else if (isFull(channel)) {
             closeOffer(channelId);
-            waiting.add(channelId);
             showToast({ text: `The slot in ${channel.name} was taken, waiting again.` });
         }
     }
 
     for (const channelId of order) {
-        if (!waiting.has(channelId)) continue;
+        const wait = waiting.get(channelId);
+        if (!wait || offers.has(channelId)) continue;
 
-        const channel = getJoinableChannel(channelId);
-        if (channel && isFull(channel)) continue;
-
-        waiting.delete(channelId);
-        if (channel) offerSlot(channel);
+        const channel = ChannelStore.getChannel(channelId);
+        if (!channel) {
+            // While a server is down its channels are unknown too, but then so is the server
+            if (!GuildStore.getGuild(wait.guildId)) continue;
+            stopWaiting(channelId);
+            showToast({ text: `${wait.name} is gone, no longer waiting for it.` });
+        } else if (UserStore.getCurrentUser().id in VoiceStateStore.getVoiceStatesForChannel(channelId)) {
+            stopWaiting(channelId);
+        } else if (isFull(channel)) {
+            if (joining.delete(channelId)) showToast({ text: `The slot in ${channel.name} was taken, waiting again.` });
+        } else if (!joining.size && PermissionStore.can(PermissionsBits.CONNECT, channel)) {
+            offerSlot(channel, ask);
+        }
     }
 }
 
@@ -371,17 +491,20 @@ export default definePlugin({
     },
 
     flux: {
-        VOICE_STATE_UPDATES({ voiceStates }: { voiceStates: VoiceStateUpdate[]; }) {
-            if (!waiting.size && !offers.size) return;
+        VOICE_STATE_UPDATES({ voiceStates, initial }: { voiceStates: VoiceStateUpdate[]; initial?: boolean; }) {
+            // Discord only knows who is in which channel from this first update on
+            if (initial && !restored) return restore();
+            if (!waiting.size) return;
 
             const userId = UserStore.getCurrentUser().id;
             const sessionId = AuthenticationStore.getSessionId();
             for (const state of voiceStates) {
-                if (state.userId !== userId || state.sessionId !== sessionId) continue;
+                if (state.userId !== userId) continue;
 
+                // Also when you joined on another device, or auto-join would later pull the call over to this one
                 if (state.channelId != null) {
-                    if (waiting.has(state.channelId) || offers.has(state.channelId)) onJoined(state.channelId);
-                } else if (state.oldChannelId != null && !SelectedChannelStore.getVoiceChannelId() && settings.store.stopOnDisconnect) {
+                    if (waiting.has(state.channelId)) onJoined(state.channelId);
+                } else if (state.sessionId === sessionId && state.oldChannelId != null && !SelectedChannelStore.getVoiceChannelId() && settings.store.stopOnDisconnect) {
                     return stopWaiting();
                 }
             }
@@ -389,11 +512,25 @@ export default definePlugin({
             check();
         },
 
-        CHANNEL_UPDATES: check,
-        CHANNEL_DELETE: check,
+        CHANNEL_UPDATES() {
+            check();
+        },
 
+        CHANNEL_DELETE() {
+            check();
+        },
+
+        GUILD_DELETE({ guild }: { guild: { id: string; unavailable?: boolean; }; }) {
+            if (guild.unavailable) return;
+            for (const [id, { guildId }] of waiting) if (guildId === guild.id) stopWaiting(id);
+        },
+
+        // The saved waits stay, for the next time this account logs in
         LOGOUT() {
+            restored = false;
             stopWaiting();
+            // Discord has already dropped its notice here, so dismissing it does nothing
+            if (currentNotice?.id === PATTERNS.waitingNotice) nextNotice();
         }
     },
 

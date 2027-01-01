@@ -31,7 +31,7 @@ export const settings = definePluginSettings({
     },
     notificationSoundUrl: {
         type: OptionType.STRING,
-        description: "URL of the sound to play when a slot opens.",
+        description: "URL of the sound to play when a slot opens. Discord only plays sounds from hosts that Equicord allows, such as raw.githubusercontent.com.",
         default: "https://raw.githubusercontent.com/Equicord/Equibored/main/sounds/waitForSlot/notification.mp3",
         isValid: (value: string) => parseUrl(value)?.protocol === "https:" || "Enter a valid https URL."
     },
